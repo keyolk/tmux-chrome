@@ -521,13 +521,16 @@ function cmd_rebind_all {
     return 1
   fi
 
-  declare -A GROUP_ID_BY_NORM
+  # normalized title<TAB>group id, one per line. A list, not `declare -A`:
+  # macOS's /bin/bash 3.2, which `env bash` finds first from tmux, has no
+  # associative arrays.
+  local by_norm=""
   while IFS=$'\t' read -r gid title; do
     [[ -z "$gid" || -z "$title" ]] && continue
     local norm
     norm=$(normalize_window_title "$title")
     [[ -z "$norm" ]] && continue
-    GROUP_ID_BY_NORM["$norm"]="$gid"
+    by_norm+="$norm"$'\t'"$gid"$'\n'
   done < <(echo "$response" | jq -r '.data[] | "\(.id)\t\(.title)"')
 
   local bound=0 cleared=0
@@ -535,8 +538,10 @@ function cmd_rebind_all {
     local target="$session:$wi"
     local norm
     norm=$(normalize_window_title "$name")
-    if [[ -n "${GROUP_ID_BY_NORM[$norm]:-}" ]]; then
-      local gid="${GROUP_ID_BY_NORM[$norm]}"
+    # The last group with this title wins, as the array assignment did.
+    local gid
+    gid=$(awk -F'\t' -v n="$norm" '$1 == n { g = $2 } END { print g }' <<<"$by_norm")
+    if [[ -n "$gid" ]]; then
       if [[ $dry_run -eq 1 ]]; then
         printf 'BIND   %-22s name=%-30s gid=%s\n' "$target" "$name" "$gid"
       else
@@ -1880,8 +1885,11 @@ function cmd_window_layout_apply {
     return 1
   fi
 
-  local result
-  result=$(osascript -l JavaScript - "$gap" "$placements_json" <<'JXA' 2>&1
+  local result script
+  # Read into a variable first and fed with <<<: macOS's /bin/bash 3.2,
+  # which tmux hooks get from `env bash`, misparses a heredoc inside $( )
+  # and fails the whole script with a syntax error (exit 2).
+  IFS= read -r -d '' script <<'JXA' || true
 ObjC.import('AppKit');
 function run(argv) {
   const gap = Math.max(0, Number(argv[0] || 0));
@@ -2045,8 +2053,8 @@ function run(argv) {
   return 'screens=' + sorted.length + ' ' + summary.join(' ');
 }
 JXA
-)
-  local rc=$?
+  local rc=0
+  result=$(osascript -l JavaScript - "$gap" "$placements_json" <<<"$script" 2>&1) || rc=$?
   if [[ $rc -ne 0 ]]; then
     echo "Error: window layout failed: $result" >&2
     return 1
@@ -2086,8 +2094,11 @@ function cmd_distribute_windows {
   local terminal_app
   terminal_app=$(detect_tmux_terminal_app) || return 1
 
-  local result
-  result=$(osascript -l JavaScript - "$terminal_app" <<'JXA' 2>&1
+  local result script
+  # Read into a variable first and fed with <<<: macOS's /bin/bash 3.2,
+  # which tmux hooks get from `env bash`, misparses a heredoc inside $( )
+  # and fails the whole script with a syntax error (exit 2).
+  IFS= read -r -d '' script <<'JXA' || true
 ObjC.import('AppKit');
 function run(argv) {
   const termApp = argv[0] || 'Ghostty';
@@ -2146,8 +2157,8 @@ function run(argv) {
   return 'moved display' + chromeDisp.i + ' -> display' + target.i;
 }
 JXA
-)
-  local rc=$?
+  local rc=0
+  result=$(osascript -l JavaScript - "$terminal_app" <<<"$script" 2>&1) || rc=$?
   if [[ $rc -ne 0 ]]; then
     echo "Error: distribute failed: $result" >&2
     return 1
@@ -2174,8 +2185,11 @@ function cmd_swap_window {
   #
   # Terminal geometry is read/written via System Events (Accessibility); Chrome
   # via its native AppleScript dictionary (bounds = {left,top,right,bottom}).
-  local result
-  result=$(osascript <<APPLESCRIPT 2>&1
+  local result script
+  # Read into a variable first and fed with <<<: macOS's /bin/bash 3.2,
+  # which tmux hooks get from `env bash`, misparses a heredoc inside $( )
+  # and fails the whole script with a syntax error (exit 2).
+  IFS= read -r -d '' script <<APPLESCRIPT || true
 tell application "System Events" to tell process "$terminal_app"
   try
     set value of attribute "AXMinimized" of front window to false
@@ -2210,8 +2224,8 @@ end tell
 -- termW x termH. Caller uses these to refresh tmux and focus the larger window.
 return (chrW as text) & "x" & (chrH as text) & " " & (termW as text) & "x" & (termH as text)
 APPLESCRIPT
-)
-  local rc=$?
+  local rc=0
+  result=$(osascript <<<"$script" 2>&1) || rc=$?
   if [[ $rc -ne 0 ]]; then
     echo "Error: window swap failed: $result" >&2
     return 1
